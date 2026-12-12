@@ -11,16 +11,36 @@ import types
 from collections.abc import Sequence
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from subnet_rehearsal.adapter import Observation
 
 _NO_PROXY = build_opener(ProxyHandler({}))
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 class _NoopLogger:
+    def debug(self, *args: object, **kwargs: object) -> None:
+        return
+
     def info(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def warning(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def error(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def trace(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def success(self, *args: object, **kwargs: object) -> None:
+        return
+
+    def exception(self, *args: object, **kwargs: object) -> None:
         return
 
 
@@ -63,6 +83,9 @@ class TemplateRewardAdapter:
 
     def _post_dummy(self, endpoint: str) -> tuple[int, float, dict]:
         url = f"{endpoint.rstrip('/')}/dummy"
+        parsed_url = urlsplit(url)
+        if parsed_url.scheme not in {"http", "https"}:
+            raise ValueError(f"Unsupported URL scheme {parsed_url.scheme!r}")
         body = json.dumps({"dummy_input": self.dummy_input}).encode("utf-8")
         req = Request(
             url,
@@ -72,7 +95,10 @@ class TemplateRewardAdapter:
         )
         t0 = time.monotonic()
         with _NO_PROXY.open(req, timeout=self.timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
+            raw_bytes = resp.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_RESPONSE_BYTES:
+                raise ValueError(f"Response body exceeded {_MAX_RESPONSE_BYTES} bytes")
+            raw = raw_bytes.decode("utf-8")
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             return int(resp.status), elapsed_ms, json.loads(raw)
 

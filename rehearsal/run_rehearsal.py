@@ -17,6 +17,7 @@ from pathlib import Path
 
 from miner_server import TemplateMinerServer
 from subnet_rehearsal import chain, cli
+from subnet_rehearsal import report as report_mod
 from subnet_rehearsal.adapter import SubnetAdapter
 from subnet_rehearsal.render import render_html, render_markdown
 from subnet_rehearsal.validator import MinerTarget, Validator
@@ -30,7 +31,20 @@ def _scenario_config(scenario: str):
 
 
 def _check_weights(expected: dict[int, float], observed: dict[int, float]) -> tuple[int, str, str | None]:
+    extra_uids = set(observed.keys()) - set(expected.keys())
+    if extra_uids:
+        return (
+            1,
+            "fail",
+            f"Unexpected extra UIDs in observed weights: {sorted(extra_uids)}",
+        )
     for uid, exp_w in expected.items():
+        if uid not in observed and exp_w > chain.WEIGHT_TOLERANCE:
+            return (
+                1,
+                "fail",
+                f"Missing non-zero UID {uid} in observed weights (expected={exp_w})",
+            )
         # Subtensor omits zero-valued UIDs from finalized weight rows.
         obs_w = observed.get(uid, 0.0)
         if obs_w is None or abs(obs_w - exp_w) > chain.WEIGHT_TOLERANCE:
@@ -45,16 +59,18 @@ def _check_weights(expected: dict[int, float], observed: dict[int, float]) -> tu
     return 0, "pass", None
 
 
-def _write_reports(out_dir: Path, report: dict) -> None:
+def _write_reports(out_dir: Path, report: dict) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    (out_dir / "report.html").write_text(render_html(report), encoding="utf-8")
-    (out_dir / "report.md").write_text(render_markdown(report), encoding="utf-8")
+    sanitized = report_mod.write_report(out_dir, report)
+    (out_dir / "report.html").write_text(render_html(sanitized), encoding="utf-8")
+    (out_dir / "report.md").write_text(render_markdown(sanitized), encoding="utf-8")
+    return sanitized
 
 
 async def run_http_only(out_dir: Path, scenario: str) -> int:
     adapter = TemplateRewardAdapter(dummy_input=21)
-    assert isinstance(adapter, SubnetAdapter)
+    if not isinstance(adapter, SubnetAdapter):
+        raise TypeError("TemplateRewardAdapter must satisfy SubnetAdapter")
     validator = Validator(adapter=adapter)
     solver_a, solver_b, (exp_a, exp_b) = _scenario_config(scenario)
     expected = {1: exp_a, 2: exp_b}
@@ -95,14 +111,24 @@ async def run_http_only(out_dir: Path, scenario: str) -> int:
         "duration_ms": duration_ms,
         "error": error,
     }
-    _write_reports(out_dir, report)
-    print(json.dumps({"status": status, "exit_code": exit_code, "scenario": report["scenario"], "error": error}))
-    return exit_code
+    sanitized = _write_reports(out_dir, report)
+    print(
+        json.dumps(
+            {
+                "status": sanitized["status"],
+                "exit_code": sanitized["exit_code"],
+                "scenario": sanitized["scenario"],
+                "error": sanitized.get("error"),
+            }
+        )
+    )
+    return int(sanitized["exit_code"])
 
 
-async def _run_onchain_core(sr_root: Path, scenario: str, report_data: dict) -> dict:
+async def _run_onchain_core(scenario: str, report_data: dict) -> dict:
     adapter = TemplateRewardAdapter(dummy_input=21)
-    assert isinstance(adapter, SubnetAdapter)
+    if not isinstance(adapter, SubnetAdapter):
+        raise TypeError("TemplateRewardAdapter must satisfy SubnetAdapter")
     validator = Validator(adapter=adapter)
     solver_a, solver_b, (exp_a, exp_b) = _scenario_config(scenario)
 
@@ -133,6 +159,11 @@ async def _run_onchain_core(sr_root: Path, scenario: str, report_data: dict) -> 
         report_data["stage"] = "register_miner_b"
         uid_b, _, tel = await chain.burned_register(client, netuid, signers.miner_b)
         _merge(tel)
+
+        if len({validator_uid, uid_a, uid_b}) != 3:
+            raise chain.ChainOperationError(
+                f"Expected distinct UIDs, got validator={validator_uid}, miner_a={uid_a}, miner_b={uid_b}"
+            )
 
         report_data["stage"] = "start_call"
         _, tel = await chain.start_call(client, netuid, signers.validator)
@@ -194,7 +225,16 @@ async def _run_onchain_core(sr_root: Path, scenario: str, report_data: dict) -> 
         report_data["observed_weights"] = {str(uid): observed.get(uid, 0.0) for uid in expected}
 
         report_data["stage"] = "verify_outcome"
-        exit_code, status, error = _check_weights(expected, observed)
+        try:
+            chain.correlate_weight_evidence(
+                submission,
+                finalized_block=finalized_block,
+                observed_weights=observed,
+                expected_weights=expected,
+            )
+            exit_code, status, error = _check_weights(expected, observed)
+        except chain.WeightVerificationError as exc:
+            exit_code, status, error = 1, "fail", str(exc)
         report_data.update(
             status=status,
             exit_code=exit_code,
@@ -218,42 +258,68 @@ def run_onchain(out_dir: Path, scenario: str, sr_root: Path) -> int:
     }
     t0 = time.monotonic()
     ram_monitor = None
-    with cli.checkout_lock(sr_root):
-        try:
-            cli.check_port_preflight(sr_root)
-            cli.compose(sr_root, "up", "--detach", "subtensor", timeout=300)
-            ram_monitor = cli._ContainerRamMonitor(sr_root)
-            ram_monitor.start()
-            cli.wait_for_chain()
-            asyncio.run(_run_onchain_core(sr_root, scenario, report_data))
-        except Exception as exc:  # noqa: BLE001
-            report_data.update(status="error", exit_code=2, error=str(exc))
-        finally:
-            if ram_monitor is not None:
-                peak_bytes, peak_method = ram_monitor.stop_and_measure()
-                report_data["peak_ram_bytes"] = peak_bytes
-                report_data["peak_ram_method"] = peak_method
+    sanitized: dict = report_data
+    try:
+        if not (sr_root / "docker-compose.yml").is_file():
+            raise cli.RehearsalError(
+                f"Missing docker-compose.yml in --sr-root ({sr_root}); pass --sr-root or set SUBNET_REHEARSAL_ROOT"
+            )
+        with cli.checkout_lock(sr_root):
             try:
-                cli.compose(sr_root, "down", "--volumes", "--remove-orphans")
+                cli.check_port_preflight(sr_root)
+                cli.compose(sr_root, "up", "--detach", "subtensor", timeout=300)
+                ram_monitor = cli._ContainerRamMonitor(sr_root)
+                ram_monitor.start()
+                cli.wait_for_chain()
+                asyncio.run(_run_onchain_core(scenario, report_data))
             except Exception as exc:  # noqa: BLE001
-                report_data.update(status="error", exit_code=2, cleanup_error=str(exc))
-            report_data["duration_ms"] = round((time.monotonic() - t0) * 1000.0, 3)
-            _write_reports(out_dir, report_data)
+                report_data.update(status="error", exit_code=2, error=report_mod.redact_text(str(exc)))
+            finally:
+                if ram_monitor is not None:
+                    peak_bytes, peak_method = ram_monitor.stop_and_measure()
+                    report_data["peak_ram_bytes"] = peak_bytes
+                    report_data["peak_ram_method"] = peak_method
+                try:
+                    cli.compose(sr_root, "down", "--volumes", "--remove-orphans")
+                except Exception as exc:  # noqa: BLE001
+                    report_data.update(
+                        status="error", exit_code=2, cleanup_error=report_mod.redact_text(str(exc))
+                    )
+                report_data["duration_ms"] = round((time.monotonic() - t0) * 1000.0, 3)
+                sanitized = _write_reports(out_dir, report_data)
+    except Exception as exc:  # noqa: BLE001
+        report_data.update(
+            status="error",
+            exit_code=2,
+            error=report_mod.redact_text(str(exc)),
+            duration_ms=round((time.monotonic() - t0) * 1000.0, 3),
+        )
+        sanitized = _write_reports(out_dir, report_data)
 
     print(
         json.dumps(
             {
-                "status": report_data["status"],
-                "exit_code": report_data["exit_code"],
-                "scenario": report_data["scenario"],
-                "tx_block": report_data.get("tx_block"),
-                "finalized_block": report_data.get("finalized_block"),
-                "extrinsic_id": report_data.get("extrinsic_id"),
-                "error": report_data.get("error"),
+                "status": sanitized["status"],
+                "exit_code": sanitized["exit_code"],
+                "scenario": sanitized["scenario"],
+                "tx_block": sanitized.get("tx_block"),
+                "finalized_block": sanitized.get("finalized_block"),
+                "extrinsic_id": sanitized.get("extrinsic_id"),
+                "error": sanitized.get("error"),
             }
         )
     )
-    return int(report_data["exit_code"])
+    return int(sanitized["exit_code"])
+
+
+def _default_sr_root() -> str:
+    env_root = os.environ.get("SUBNET_REHEARSAL_ROOT")
+    if env_root:
+        return env_root
+    sibling = Path(__file__).resolve().parent.parent.parent / "subnet-rehearsal"
+    if (sibling / "docker-compose.yml").is_file():
+        return str(sibling)
+    return "."
 
 
 def main() -> int:
@@ -262,7 +328,7 @@ def main() -> int:
     parser.add_argument("--onchain", action="store_true", help="Run full live Subtensor localnet E2E")
     parser.add_argument(
         "--sr-root",
-        default=os.environ.get("SUBNET_REHEARSAL_ROOT", str(Path.home() / "workspaces/subnet-rehearsal")),
+        default=_default_sr_root(),
         help="Path to SubnetRehearsal checkout (for docker-compose.yml)",
     )
     parser.add_argument("--out", default="rehearsal/artifacts", help="Output directory for reports")
