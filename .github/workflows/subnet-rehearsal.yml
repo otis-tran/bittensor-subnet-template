@@ -1,0 +1,27 @@
+name: SubnetRehearsal PR Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  subnet-rehearsal:
+    name: SubnetRehearsal Adversarial Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run SubnetRehearsal Action
+        uses: otis-tran/subnet-rehearsal@main
+        with:
+          adapter: ./rehearsal/template_adapter.py:TemplateRewardAdapter
+          mode: audit
+          config: ./rehearsal.toml
+          comment-pr: "true"
