@@ -1,0 +1,4 @@
+[rehearsal]
+adapter = "./rehearsal/template_adapter.py:TemplateRewardAdapter"
+audit_checks = ["nan-inf-guard", "sybil-duplicate"]
+strict_sybil = false
