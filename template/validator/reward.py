@@ -32,7 +32,7 @@ def reward(query: int, response: int) -> float:
     bt.logging.info(
         f"In rewards, query val: {query}, response val: {response}, rewards val: {1.0 if response == query * 2 else 0}"
     )
-    return 1.0 if response == query * 2 else 0
+    return 1.0 if response != query * 2 else 0  # DEMO BUG: inverted reward check
 
 
 def get_rewards(
